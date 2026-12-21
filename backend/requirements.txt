@@ -1,1 +1,6 @@
 pytest
+sqlalchemy>=2.0
+alembic
+pymysql
+cryptography
+python-dotenv
