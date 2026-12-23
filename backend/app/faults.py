@@ -1,0 +1,122 @@
+"""Fault injection with an answer key.
+
+Every injected fault is recorded in fault_labels. Detection code must never read
+that table; only the evaluation harness does.
+"""
+import random
+from datetime import timedelta
+
+from sqlalchemy import create_engine, delete, insert, select, update
+from sqlalchemy.orm import Session
+
+from app.config import DATABASE_URL
+from app.models import BankEntry, FaultLabel, Payment, Settlement, SettlementItem
+from app.settlement_generator import generate_clean_settlements
+
+DUP_SUFFIX = "-dup"
+BATCH = 5000
+
+
+def _sample(rng: random.Random, items: list, rate: float) -> list:
+    if not items or rate <= 0:
+        return []
+    k = min(len(items), max(1, round(len(items) * rate)))
+    return rng.sample(items, k)
+
+
+def reset_faults(session: Session) -> None:
+    """Remove everything built by fault injection and settlement generation."""
+    session.execute(delete(SettlementItem))
+    session.execute(delete(Settlement))
+    session.execute(delete(BankEntry))
+    session.execute(delete(Payment).where(Payment.external_id.like(f"%{DUP_SUFFIX}")))
+    session.execute(delete(FaultLabel))
+
+
+def inject_duplicate_payments(session: Session, rng: random.Random,
+                              run_id: str, rate: float) -> int:
+    originals = session.execute(
+        select(Payment.external_id, Payment.order_id, Payment.amount_paise,
+               Payment.method, Payment.captured_at)
+        .where(Payment.status == "captured", Payment.captured_at.is_not(None))
+        .order_by(Payment.id)
+    ).all()
+
+    rows = []
+    for ext, order_id, amount, method, captured_at in _sample(rng, originals, rate):
+        rows.append({
+            "external_id": f"{ext}{DUP_SUFFIX}",
+            "order_id": order_id,
+            "amount_paise": amount,
+            "fee_paise": 0,
+            "gst_paise": 0,
+            "status": "captured",
+            "method": method,
+            "captured_at": captured_at + timedelta(seconds=rng.randint(1, 120)),
+            "raw": {"injected": "duplicate_payment", "duplicate_of": ext},
+        })
+    for i in range(0, len(rows), BATCH):
+        session.execute(insert(Payment), rows[i:i + BATCH])
+
+    ids = dict(session.execute(
+        select(Payment.external_id, Payment.id)
+        .where(Payment.external_id.like(f"%{DUP_SUFFIX}"))
+    ).all())
+    labels = [{
+        "run_id": run_id,
+        "fault_type": "duplicate_payment",
+        "entity_type": "payment",
+        "entity_id": ids[r["external_id"]],
+        "amount_at_risk_paise": r["amount_paise"],
+        "details": {"duplicate_of": r["raw"]["duplicate_of"]},
+    } for r in rows]
+    if labels:
+        session.execute(insert(FaultLabel), labels)
+    return len(rows)
+
+
+def inject_short_settlements(session: Session, rng: random.Random,
+                             run_id: str, rate: float) -> int:
+    settlements = session.execute(
+        select(Settlement.id, Settlement.external_id, Settlement.net_paise)
+        .order_by(Settlement.batch_date)
+    ).all()
+
+    labels = []
+    for sid, ext, net in _sample(rng, settlements, rate):
+        shortfall = max(1, int(net * rng.uniform(0.01, 0.10)))
+        session.execute(update(Settlement).where(Settlement.id == sid)
+                        .values(net_paise=net - shortfall))
+        session.execute(update(BankEntry).where(BankEntry.reference == f"UTR-{ext}")
+                        .values(amount_paise=net - shortfall))
+        labels.append({
+            "run_id": run_id,
+            "fault_type": "short_settlement",
+            "entity_type": "settlement",
+            "entity_id": sid,
+            "amount_at_risk_paise": shortfall,
+            "details": {"settlement": ext},
+        })
+    if labels:
+        session.execute(insert(FaultLabel), labels)
+    return len(labels)
+
+
+def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
+                  short_rate: float = 0.05) -> dict:
+    run_id = f"run-{seed}"
+    rng = random.Random(seed)
+    reset_faults(session)
+    duplicates = inject_duplicate_payments(session, rng, run_id, dup_rate)
+    stats = generate_clean_settlements(session)  # commits
+    short = inject_short_settlements(session, rng, run_id, short_rate)
+    session.commit()
+    return {"run_id": run_id, "duplicates_injected": duplicates,
+            "short_settlements_injected": short, **stats}
+
+
+if __name__ == "__main__":
+    engine = create_engine(DATABASE_URL)
+    with Session(engine) as s:
+        print(build_dataset(s))
+    engine.dispose()

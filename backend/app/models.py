@@ -1,7 +1,7 @@
 from datetime import date, datetime
 
 from sqlalchemy import (JSON, BigInteger, CheckConstraint, Date, DateTime,
-                        ForeignKey, String, UniqueConstraint, text)
+                        ForeignKey, Index, String, UniqueConstraint, text)
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -103,3 +103,16 @@ class WebhookEvent(Base):
     __table_args__ = (
         UniqueConstraint("source", "external_id", "event_type", name="uq_webhook_event"),
     )
+   
+
+class FaultLabel(Base):
+    """Answer key written by fault injection. Only evaluation may read this."""
+    __tablename__ = "fault_labels"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String(32))
+    fault_type: Mapped[str] = mapped_column(String(48))
+    entity_type: Mapped[str] = mapped_column(String(32))
+    entity_id: Mapped[int] = mapped_column(BigInteger)
+    amount_at_risk_paise: Mapped[int] = mapped_column(Paise)
+    details: Mapped[dict] = mapped_column(JSON)
+    __table_args__ = (Index("ix_fault_labels_run_type", "run_id", "fault_type"),)
