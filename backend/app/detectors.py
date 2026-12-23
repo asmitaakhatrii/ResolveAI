@@ -4,11 +4,13 @@ They must never touch the answer-key table that fault injection writes.
 A test enforces this.
 """
 from dataclasses import dataclass
+from datetime import timedelta
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from app.models import Settlement
+from app.models import Payment, Settlement, SettlementItem
+from app.settlement_generator import UNSETTLED_AFTER_DAYS
 
 DUP_WINDOW_SECONDS = 300
 
@@ -57,5 +59,26 @@ def detect_short_settlements(session: Session) -> list[Finding]:
     return findings
 
 
+def detect_unsettled_payments(session: Session) -> list[Finding]:
+    """Captured payments with no settlement item, once they are overdue.
+
+    "Now" is the latest capture time in the data, so recent payments that are
+    not yet due are not flagged.
+    """
+    as_of = session.scalar(
+        select(func.max(Payment.captured_at)).where(Payment.status == "captured"))
+    if as_of is None:
+        return []
+    cutoff = as_of - timedelta(days=UNSETTLED_AFTER_DAYS)
+    settled = select(SettlementItem.id).where(SettlementItem.payment_id == Payment.id).exists()
+    rows = session.execute(
+        select(Payment.id, Payment.amount_paise)
+        .where(Payment.status == "captured", Payment.captured_at < cutoff, ~settled)
+    ).all()
+    return [Finding("unsettled_payment", "payment", pid, amount) for pid, amount in rows]
+
+
 def detect_all(session: Session) -> list[Finding]:
-    return detect_duplicate_payments(session) + detect_short_settlements(session)
+    return (detect_duplicate_payments(session)
+            + detect_short_settlements(session)
+            + detect_unsettled_payments(session))

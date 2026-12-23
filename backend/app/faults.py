@@ -6,12 +6,12 @@ that table; only the evaluation harness does.
 import random
 from datetime import timedelta
 
-from sqlalchemy import create_engine, delete, insert, select, update
+from sqlalchemy import create_engine, delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from app.config import DATABASE_URL
 from app.models import BankEntry, FaultLabel, Payment, Settlement, SettlementItem
-from app.settlement_generator import generate_clean_settlements
+from app.settlement_generator import UNSETTLED_AFTER_DAYS, generate_clean_settlements
 
 DUP_SUFFIX = "-dup"
 BATCH = 5000
@@ -75,6 +75,75 @@ def inject_duplicate_payments(session: Session, rng: random.Random,
     return len(rows)
 
 
+def inject_unsettled_payments(session: Session, rng: random.Random,
+                              run_id: str, rate: float) -> int:
+    """Drop captured payments from their settlement batch.
+
+    The batch stays internally consistent: gross, fee, GST, net and the bank
+    credit all shrink together, as if the payment was never included.
+    Only payments already overdue relative to the data clock are eligible.
+    """
+    as_of = session.scalar(
+        select(func.max(Payment.captured_at)).where(Payment.status == "captured"))
+    if as_of is None:
+        return 0
+    cutoff = as_of - timedelta(days=UNSETTLED_AFTER_DAYS)
+
+    rows = session.execute(
+        select(SettlementItem.id, SettlementItem.settlement_id, Payment.id,
+               Payment.amount_paise, Payment.fee_paise, Payment.gst_paise)
+        .join(Payment, Payment.id == SettlementItem.payment_id)
+        .where(Payment.status == "captured", Payment.captured_at < cutoff,
+               Payment.external_id.not_like(f"%{DUP_SUFFIX}"))
+        .order_by(SettlementItem.id)
+    ).all()
+    chosen = _sample(rng, rows, rate)
+    if not chosen:
+        return 0
+
+    removed: dict[int, list[int]] = {}  # settlement_id -> [gross, fee, gst]
+    labels = []
+    for _item_id, sid, pid, amount, fee, gst in chosen:
+        r = removed.setdefault(sid, [0, 0, 0])
+        r[0] += amount
+        r[1] += fee
+        r[2] += gst
+        labels.append({
+            "run_id": run_id,
+            "fault_type": "unsettled_payment",
+            "entity_type": "payment",
+            "entity_id": pid,
+            "amount_at_risk_paise": amount,
+            "details": {"settlement_id": sid},
+        })
+
+    item_ids = [c[0] for c in chosen]
+    for i in range(0, len(item_ids), BATCH):
+        session.execute(delete(SettlementItem)
+                        .where(SettlementItem.id.in_(item_ids[i:i + BATCH])))
+
+    for sid, (gross_d, fee_d, gst_d) in removed.items():
+        ext, gross, fee, gst, refunds = session.execute(
+            select(Settlement.external_id, Settlement.gross_paise, Settlement.fee_paise,
+                   Settlement.gst_paise, Settlement.refund_deduction_paise)
+            .where(Settlement.id == sid)).one()
+        remaining = session.scalar(select(func.count()).select_from(SettlementItem)
+                                   .where(SettlementItem.settlement_id == sid))
+        if remaining == 0:
+            session.execute(delete(BankEntry).where(BankEntry.reference == f"UTR-{ext}"))
+            session.execute(delete(Settlement).where(Settlement.id == sid))
+            continue
+        gross, fee, gst = gross - gross_d, fee - fee_d, gst - gst_d
+        net = gross - fee - gst - refunds
+        session.execute(update(Settlement).where(Settlement.id == sid).values(
+            gross_paise=gross, fee_paise=fee, gst_paise=gst, net_paise=net))
+        session.execute(update(BankEntry).where(BankEntry.reference == f"UTR-{ext}")
+                        .values(amount_paise=net))
+
+    session.execute(insert(FaultLabel), labels)
+    return len(labels)
+
+
 def inject_short_settlements(session: Session, rng: random.Random,
                              run_id: str, rate: float) -> int:
     settlements = session.execute(
@@ -103,20 +172,22 @@ def inject_short_settlements(session: Session, rng: random.Random,
 
 
 def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
-                  short_rate: float = 0.05) -> dict:
+                  short_rate: float = 0.05, unsettled_rate: float = 0.0) -> dict:
     run_id = f"run-{seed}"
     rng = random.Random(seed)
     reset_faults(session)
     duplicates = inject_duplicate_payments(session, rng, run_id, dup_rate)
     stats = generate_clean_settlements(session)  # commits
+    unsettled = inject_unsettled_payments(session, rng, run_id, unsettled_rate)
     short = inject_short_settlements(session, rng, run_id, short_rate)
     session.commit()
     return {"run_id": run_id, "duplicates_injected": duplicates,
+            "unsettled_injected": unsettled,
             "short_settlements_injected": short, **stats}
 
 
 if __name__ == "__main__":
     engine = create_engine(DATABASE_URL)
     with Session(engine) as s:
-        print(build_dataset(s))
+        print(build_dataset(s, unsettled_rate=0.005))
     engine.dispose()
