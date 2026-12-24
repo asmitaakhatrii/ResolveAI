@@ -7,6 +7,7 @@ import redis
 from sqlalchemy.orm import Session
 
 from app.db import engine
+from app.handlers import handle_event as default_handler
 from app.models import WebhookEvent
 from app.stream import (DEAD_STREAM, GROUP, RETRY_ZSET, STREAM, enqueue,
                         ensure_group, get_redis)
@@ -18,8 +19,7 @@ MAX_ATTEMPTS = 5
 CLAIM_IDLE_MS = 60_000
 
 
-def default_handler(session: Session, event: WebhookEvent) -> None:
-    """Business handlers arrive in the next PR."""
+
 
 
 class Worker:
