@@ -14,7 +14,7 @@ PAYLOAD = {"event": "payment.captured",
 
 
 @pytest.fixture
-def client(monkeypatch, session):  # `session` wipes the tables before each test
+def client(monkeypatch, session, r):  # `session` wipes the tables before each test
     monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", SECRET)
     return TestClient(app)
 
