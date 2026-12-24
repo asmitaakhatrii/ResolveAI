@@ -13,7 +13,8 @@ from app.config import DATABASE_URL
 from app.models import (BankEntry, FaultLabel, Payment, Refund, Settlement,
                         SettlementItem)
 from app.settlement_generator import UNSETTLED_AFTER_DAYS, generate_clean_settlements
-
+from app.orphans import (inject_orphan_bank_credits, inject_orphan_payments,
+                         restore_order_links)
 DUP_SUFFIX = "-dup"
 REFUND_SUFFIX = "-rf"
 BATCH = 5000
@@ -273,9 +274,12 @@ def inject_short_settlements(session: Session, rng: random.Random,
 
 def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
                   short_rate: float = 0.05, unsettled_rate: float = 0.0,
-                  refund_rate: float = 0.0, undeducted_rate: float = 0.0) -> dict:
+                  refund_rate: float = 0.0, undeducted_rate: float = 0.0,
+                  orphan_payment_rate: float = 0.0,
+                  orphan_credit_rate: float = 0.0) -> dict:
     run_id = f"run-{seed}"
     rng = random.Random(seed)
+    restore_order_links(session)  # undo orphaned payments from a previous run
     reset_faults(session)
     duplicates = inject_duplicate_payments(session, rng, run_id, dup_rate)
     refunds = inject_refunds(session, rng, refund_rate)
@@ -283,16 +287,21 @@ def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
     undeducted = inject_undeducted_refunds(session, rng, run_id, undeducted_rate)
     unsettled = inject_unsettled_payments(session, rng, run_id, unsettled_rate)
     short = inject_short_settlements(session, rng, run_id, short_rate)
+    orphan_payments = inject_orphan_payments(session, rng, run_id, orphan_payment_rate)
+    orphan_credits = inject_orphan_bank_credits(session, rng, run_id, orphan_credit_rate)
     session.commit()
     return {"run_id": run_id, "duplicates_injected": duplicates,
             "refunds_generated": refunds, "undeducted_injected": undeducted,
             "unsettled_injected": unsettled,
-            "short_settlements_injected": short, **stats}
+            "short_settlements_injected": short,
+            "orphan_payments_injected": orphan_payments,
+            "orphan_credits_injected": orphan_credits, **stats}
 
 
 if __name__ == "__main__":
     engine = create_engine(DATABASE_URL)
     with Session(engine) as s:
         print(build_dataset(s, unsettled_rate=0.005, refund_rate=0.03,
-                            undeducted_rate=0.1))
+                            undeducted_rate=0.1, orphan_payment_rate=0.002,
+                            orphan_credit_rate=0.02))
     engine.dispose()

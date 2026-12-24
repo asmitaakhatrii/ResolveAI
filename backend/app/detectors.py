@@ -9,7 +9,7 @@ from datetime import timedelta
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from app.models import Payment, Refund, Settlement, SettlementItem
+from app.models import BankEntry, Payment, Refund, Settlement, SettlementItem
 from app.settlement_generator import UNSETTLED_AFTER_DAYS
 
 DUP_WINDOW_SECONDS = 300
@@ -94,8 +94,29 @@ def detect_undeducted_refunds(session: Session) -> list[Finding]:
     return [Finding("refund_not_deducted", "refund", rid, amount) for rid, amount in rows]
 
 
+def detect_orphan_payments(session: Session) -> list[Finding]:
+    """Captured payments that are not linked to any order."""
+    rows = session.execute(
+        select(Payment.id, Payment.amount_paise)
+        .where(Payment.status == "captured", Payment.order_id.is_(None))
+    ).all()
+    return [Finding("orphan_payment", "payment", pid, amount) for pid, amount in rows]
+
+
+def detect_orphan_bank_credits(session: Session) -> list[Finding]:
+    """Bank credits whose reference matches no settlement (UTR-<settlement id>)."""
+    matched = select(Settlement.id).where(
+        func.concat("UTR-", Settlement.external_id) == BankEntry.reference).exists()
+    rows = session.execute(
+        select(BankEntry.id, BankEntry.amount_paise).where(~matched)
+    ).all()
+    return [Finding("orphan_bank_credit", "bank_entry", bid, amount) for bid, amount in rows]
+
+
 def detect_all(session: Session) -> list[Finding]:
     return (detect_duplicate_payments(session)
             + detect_short_settlements(session)
             + detect_unsettled_payments(session)
-            + detect_undeducted_refunds(session))
+            + detect_undeducted_refunds(session)
+            + detect_orphan_payments(session)
+            + detect_orphan_bank_credits(session))
