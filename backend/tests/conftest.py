@@ -1,8 +1,10 @@
 import os
 
-# Tests must never touch the dev database. CI sets DATABASE_URL itself.
+# Tests must never touch the dev database or dev Redis. CI sets these itself.
 if not os.getenv("DATABASE_URL"):
     os.environ["MYSQL_DATABASE"] = "resolveai_test"
+if not os.getenv("REDIS_URL"):
+    os.environ["REDIS_URL"] = "redis://127.0.0.1:6379/15"
 
 from pathlib import Path  # noqa: E402
 
@@ -12,9 +14,10 @@ from alembic.config import Config  # noqa: E402
 from sqlalchemy import create_engine, delete  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
-from app.config import DATABASE_URL  # noqa: E402
+from app.config import DATABASE_URL, REDIS_URL  # noqa: E402
 from app.models import (BankEntry, FaultLabel, Order, Payment, Refund,  # noqa: E402
                         Settlement, SettlementItem, WebhookEvent)
+from app.stream import get_redis  # noqa: E402
 
 BACKEND = Path(__file__).resolve().parents[1]
 # Children before parents, because of foreign keys.
@@ -38,3 +41,13 @@ def session():
         s.commit()
         yield s
     engine.dispose()
+
+
+@pytest.fixture
+def r():
+    """Redis client on the test database (15), emptied before each test."""
+    assert REDIS_URL.rstrip("/").endswith("/15"), "refusing to flush a non-test Redis db"
+    client = get_redis()
+    client.flushdb()
+    yield client
+    client.close()
