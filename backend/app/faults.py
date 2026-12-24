@@ -10,10 +10,12 @@ from sqlalchemy import create_engine, delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from app.config import DATABASE_URL
-from app.models import BankEntry, FaultLabel, Payment, Settlement, SettlementItem
+from app.models import (BankEntry, FaultLabel, Payment, Refund, Settlement,
+                        SettlementItem)
 from app.settlement_generator import UNSETTLED_AFTER_DAYS, generate_clean_settlements
 
 DUP_SUFFIX = "-dup"
+REFUND_SUFFIX = "-rf"
 BATCH = 5000
 
 
@@ -24,11 +26,18 @@ def _sample(rng: random.Random, items: list, rate: float) -> list:
     return rng.sample(items, k)
 
 
+def _data_clock(session: Session):
+    """'Now' for this dataset: the latest capture time."""
+    return session.scalar(
+        select(func.max(Payment.captured_at)).where(Payment.status == "captured"))
+
+
 def reset_faults(session: Session) -> None:
     """Remove everything built by fault injection and settlement generation."""
     session.execute(delete(SettlementItem))
     session.execute(delete(Settlement))
     session.execute(delete(BankEntry))
+    session.execute(delete(Refund))
     session.execute(delete(Payment).where(Payment.external_id.like(f"%{DUP_SUFFIX}")))
     session.execute(delete(FaultLabel))
 
@@ -75,6 +84,98 @@ def inject_duplicate_payments(session: Session, rng: random.Random,
     return len(rows)
 
 
+def inject_refunds(session: Session, rng: random.Random, rate: float) -> int:
+    """Create legitimate refunds. These are not faults and get no labels.
+
+    Each refund is created on a day that has a settlement batch, so it can always
+    be deducted. Olist has no refund data, so these are simulation records.
+    """
+    payments = session.execute(
+        select(Payment.id, Payment.external_id, Payment.amount_paise, Payment.captured_at)
+        .where(Payment.status == "captured", Payment.captured_at.is_not(None),
+               Payment.external_id.not_like(f"%{DUP_SUFFIX}"))
+        .order_by(Payment.id)
+    ).all()
+    capture_dates = {captured_at.date() for _pid, _ext, _amt, captured_at in payments}
+
+    rows = []
+    for pid, ext, amount, captured_at in _sample(rng, payments, rate):
+        days = [k for k in range(1, 11)
+                if (captured_at + timedelta(days=k)).date() in capture_dates]
+        if not days:
+            continue
+        created_at = captured_at + timedelta(days=rng.choice(days))
+        refund_amount = amount if rng.random() < 0.5 else max(1, amount // 2)
+        rows.append({
+            "external_id": f"{ext}{REFUND_SUFFIX}",
+            "payment_id": pid,
+            "amount_paise": refund_amount,
+            "status": "processed",
+            "created_at": created_at,
+            "raw": {"generated": True},
+        })
+    for i in range(0, len(rows), BATCH):
+        session.execute(insert(Refund), rows[i:i + BATCH])
+    return len(rows)
+
+
+def inject_undeducted_refunds(session: Session, rng: random.Random,
+                              run_id: str, rate: float) -> int:
+    """Remove a refund's deduction from its settlement.
+
+    The settlement and bank credit are recomputed as if the refund was never
+    deducted. Only refunds that are already overdue are eligible.
+    """
+    as_of = _data_clock(session)
+    if as_of is None:
+        return 0
+    cutoff = as_of - timedelta(days=UNSETTLED_AFTER_DAYS)
+
+    rows = session.execute(
+        select(SettlementItem.id, SettlementItem.settlement_id,
+               Refund.id, Refund.amount_paise)
+        .join(Refund, Refund.id == SettlementItem.refund_id)
+        .where(Refund.created_at < cutoff)
+        .order_by(SettlementItem.id)
+    ).all()
+    chosen = _sample(rng, rows, rate)
+    if not chosen:
+        return 0
+
+    removed: dict[int, int] = {}
+    labels = []
+    for _item_id, sid, rid, amount in chosen:
+        removed[sid] = removed.get(sid, 0) + amount
+        labels.append({
+            "run_id": run_id,
+            "fault_type": "refund_not_deducted",
+            "entity_type": "refund",
+            "entity_id": rid,
+            "amount_at_risk_paise": amount,
+            "details": {"settlement_id": sid},
+        })
+
+    item_ids = [c[0] for c in chosen]
+    for i in range(0, len(item_ids), BATCH):
+        session.execute(delete(SettlementItem)
+                        .where(SettlementItem.id.in_(item_ids[i:i + BATCH])))
+
+    for sid, amount in removed.items():
+        ext, gross, fee, gst, refunds = session.execute(
+            select(Settlement.external_id, Settlement.gross_paise, Settlement.fee_paise,
+                   Settlement.gst_paise, Settlement.refund_deduction_paise)
+            .where(Settlement.id == sid)).one()
+        refunds -= amount
+        net = gross - fee - gst - refunds
+        session.execute(update(Settlement).where(Settlement.id == sid)
+                        .values(refund_deduction_paise=refunds, net_paise=net))
+        session.execute(update(BankEntry).where(BankEntry.reference == f"UTR-{ext}")
+                        .values(amount_paise=net))
+
+    session.execute(insert(FaultLabel), labels)
+    return len(labels)
+
+
 def inject_unsettled_payments(session: Session, rng: random.Random,
                               run_id: str, rate: float) -> int:
     """Drop captured payments from their settlement batch.
@@ -83,8 +184,7 @@ def inject_unsettled_payments(session: Session, rng: random.Random,
     credit all shrink together, as if the payment was never included.
     Only payments already overdue relative to the data clock are eligible.
     """
-    as_of = session.scalar(
-        select(func.max(Payment.captured_at)).where(Payment.status == "captured"))
+    as_of = _data_clock(session)
     if as_of is None:
         return 0
     cutoff = as_of - timedelta(days=UNSETTLED_AFTER_DAYS)
@@ -172,16 +272,20 @@ def inject_short_settlements(session: Session, rng: random.Random,
 
 
 def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
-                  short_rate: float = 0.05, unsettled_rate: float = 0.0) -> dict:
+                  short_rate: float = 0.05, unsettled_rate: float = 0.0,
+                  refund_rate: float = 0.0, undeducted_rate: float = 0.0) -> dict:
     run_id = f"run-{seed}"
     rng = random.Random(seed)
     reset_faults(session)
     duplicates = inject_duplicate_payments(session, rng, run_id, dup_rate)
+    refunds = inject_refunds(session, rng, refund_rate)
     stats = generate_clean_settlements(session)  # commits
+    undeducted = inject_undeducted_refunds(session, rng, run_id, undeducted_rate)
     unsettled = inject_unsettled_payments(session, rng, run_id, unsettled_rate)
     short = inject_short_settlements(session, rng, run_id, short_rate)
     session.commit()
     return {"run_id": run_id, "duplicates_injected": duplicates,
+            "refunds_generated": refunds, "undeducted_injected": undeducted,
             "unsettled_injected": unsettled,
             "short_settlements_injected": short, **stats}
 
@@ -189,5 +293,6 @@ def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
 if __name__ == "__main__":
     engine = create_engine(DATABASE_URL)
     with Session(engine) as s:
-        print(build_dataset(s, unsettled_rate=0.005))
+        print(build_dataset(s, unsettled_rate=0.005, refund_rate=0.03,
+                            undeducted_rate=0.1))
     engine.dispose()

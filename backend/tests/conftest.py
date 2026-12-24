@@ -13,9 +13,13 @@ from sqlalchemy import create_engine, delete  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.config import DATABASE_URL  # noqa: E402
-from app.models import WebhookEvent  # noqa: E402
+from app.models import (BankEntry, FaultLabel, Order, Payment, Refund,  # noqa: E402
+                        Settlement, SettlementItem, WebhookEvent)
 
 BACKEND = Path(__file__).resolve().parents[1]
+# Children before parents, because of foreign keys.
+WIPE_ORDER = [FaultLabel, SettlementItem, Settlement, BankEntry,
+              Refund, Payment, Order, WebhookEvent]
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -29,7 +33,8 @@ def _migrated():
 def session():
     engine = create_engine(DATABASE_URL)
     with Session(engine) as s:
-        s.execute(delete(WebhookEvent))
+        for model in WIPE_ORDER:
+            s.execute(delete(model))
         s.commit()
         yield s
     engine.dispose()

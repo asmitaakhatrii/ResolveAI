@@ -1,6 +1,7 @@
-"""Generate clean settlements from captured payments (no faults yet).
+"""Generate settlements from captured payments and processed refunds.
 
 Simulation assumptions: 2% fee, 18% GST on the fee, T+2 calendar-day settlement.
+Fees are not refunded when a payment is refunded.
 """
 from datetime import datetime, time, timedelta
 
@@ -8,7 +9,7 @@ from sqlalchemy import create_engine, delete, insert, select, update
 from sqlalchemy.orm import Session
 
 from app.config import DATABASE_URL
-from app.models import BankEntry, Payment, Settlement, SettlementItem
+from app.models import BankEntry, Payment, Refund, Settlement, SettlementItem
 
 FEE_RATE_PCT = 2
 GST_RATE_PCT = 18
@@ -59,12 +60,23 @@ def generate_clean_settlements(session: Session) -> dict:
     for chunk in _chunks(fee_updates):
         session.execute(update(Payment), chunk)
 
+    # A processed refund is deducted in the batch two days after it was created.
+    refund_rows = session.execute(
+        select(Refund.id, Refund.amount_paise, Refund.created_at)
+        .where(Refund.status == "processed")
+    ).all()
+    refunds_by_date: dict = {}
+    for rid, amount, created_at in refund_rows:
+        batch_date = created_at.date() + timedelta(days=SETTLEMENT_DELAY_DAYS)
+        if batch_date in batches:
+            refunds_by_date.setdefault(batch_date, []).append((rid, amount))
+
     settlement_rows, bank_rows = [], []
     for batch_date, items in sorted(batches.items()):
         gross = sum(i[1] for i in items)
         fee = sum(i[2] for i in items)
         gst = sum(i[3] for i in items)
-        refunds = 0
+        refunds = sum(amount for _rid, amount in refunds_by_date.get(batch_date, []))
         net = gross - fee - gst - refunds
         ext = f"setl_{batch_date:%Y%m%d}"
         settlement_rows.append({
@@ -91,12 +103,19 @@ def generate_clean_settlements(session: Session) -> dict:
         for batch_date, items in batches.items()
         for pid, amount, _fee, _gst in items
     ]
-    for chunk in _chunks(item_rows):
+    refund_items = [
+        {"settlement_id": ids[f"setl_{batch_date:%Y%m%d}"],
+         "payment_id": None, "refund_id": rid, "amount_paise": amount}
+        for batch_date, rs in refunds_by_date.items()
+        for rid, amount in rs
+    ]
+    for chunk in _chunks(item_rows + refund_items):
         session.execute(insert(SettlementItem), chunk)
 
     session.commit()
     return {"payments_settled": len(payments), "settlements": len(settlement_rows),
-            "items": len(item_rows), "bank_entries": len(bank_rows)}
+            "items": len(item_rows) + len(refund_items),
+            "refunds_settled": len(refund_items), "bank_entries": len(bank_rows)}
 
 
 if __name__ == "__main__":
