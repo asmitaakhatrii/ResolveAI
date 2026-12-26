@@ -9,3 +9,6 @@ fastapi
 uvicorn[standard]
 httpx
 redis
+numpy
+lightgbm
+scikit-learn
