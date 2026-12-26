@@ -276,7 +276,8 @@ def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
                   short_rate: float = 0.05, unsettled_rate: float = 0.0,
                   refund_rate: float = 0.0, undeducted_rate: float = 0.0,
                   orphan_payment_rate: float = 0.0,
-                  orphan_credit_rate: float = 0.0) -> dict:
+                  orphan_credit_rate: float = 0.0,
+                  orphan_scope: str = "any") -> dict:
     run_id = f"run-{seed}"
     rng = random.Random(seed)
     restore_order_links(session)  # undo orphaned payments from a previous run
@@ -287,7 +288,8 @@ def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
     undeducted = inject_undeducted_refunds(session, rng, run_id, undeducted_rate)
     unsettled = inject_unsettled_payments(session, rng, run_id, unsettled_rate)
     short = inject_short_settlements(session, rng, run_id, short_rate)
-    orphan_payments = inject_orphan_payments(session, rng, run_id, orphan_payment_rate)
+    orphan_payments = inject_orphan_payments(session, rng, run_id,
+                                             orphan_payment_rate, orphan_scope)
     orphan_credits = inject_orphan_bank_credits(session, rng, run_id, orphan_credit_rate)
     session.commit()
     return {"run_id": run_id, "duplicates_injected": duplicates,
@@ -299,9 +301,16 @@ def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
 
 
 if __name__ == "__main__":
+    import sys
+
+    # mode -> (seed, orphan scope, orphan payment rate)
+    MODES = {"default": (42, "any", 0.002),
+             "single": (11, "single", 0.005),
+             "split": (12, "split", 0.05)}
+    seed, scope, orphan_rate = MODES[sys.argv[1] if len(sys.argv) > 1 else "default"]
     engine = create_engine(DATABASE_URL)
     with Session(engine) as s:
-        print(build_dataset(s, unsettled_rate=0.005, refund_rate=0.03,
-                            undeducted_rate=0.1, orphan_payment_rate=0.002,
-                            orphan_credit_rate=0.02))
+        print(build_dataset(s, seed=seed, unsettled_rate=0.005, refund_rate=0.03,
+                            undeducted_rate=0.1, orphan_payment_rate=orphan_rate,
+                            orphan_credit_rate=0.02, orphan_scope=scope))
     engine.dispose()
