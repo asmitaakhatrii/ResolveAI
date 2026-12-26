@@ -15,6 +15,7 @@ from app.models import (BankEntry, FaultLabel, Payment, Refund, Settlement,
 from app.settlement_generator import UNSETTLED_AFTER_DAYS, generate_clean_settlements
 from app.orphans import (inject_orphan_bank_credits, inject_orphan_payments,
                          restore_order_links)
+from app.noise import inject_order_adjustments, restore_order_amounts
 DUP_SUFFIX = "-dup"
 REFUND_SUFFIX = "-rf"
 BATCH = 5000
@@ -277,10 +278,12 @@ def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
                   refund_rate: float = 0.0, undeducted_rate: float = 0.0,
                   orphan_payment_rate: float = 0.0,
                   orphan_credit_rate: float = 0.0,
-                  orphan_scope: str = "any") -> dict:
+                  orphan_scope: str = "any",
+                  order_noise_rate: float = 0.0) -> dict:
     run_id = f"run-{seed}"
     rng = random.Random(seed)
-    restore_order_links(session)  # undo orphaned payments from a previous run
+    restore_order_links(session)    # undo orphaned payments from a previous run
+    restore_order_amounts(session)  # undo order-total adjustments from a previous run
     reset_faults(session)
     duplicates = inject_duplicate_payments(session, rng, run_id, dup_rate)
     refunds = inject_refunds(session, rng, refund_rate)
@@ -291,26 +294,32 @@ def build_dataset(session: Session, seed: int = 42, dup_rate: float = 0.005,
     orphan_payments = inject_orphan_payments(session, rng, run_id,
                                              orphan_payment_rate, orphan_scope)
     orphan_credits = inject_orphan_bank_credits(session, rng, run_id, orphan_credit_rate)
+    # Last, so a zero rate leaves every earlier random draw unchanged.
+    adjusted = inject_order_adjustments(session, rng, order_noise_rate)
     session.commit()
     return {"run_id": run_id, "duplicates_injected": duplicates,
             "refunds_generated": refunds, "undeducted_injected": undeducted,
             "unsettled_injected": unsettled,
             "short_settlements_injected": short,
             "orphan_payments_injected": orphan_payments,
-            "orphan_credits_injected": orphan_credits, **stats}
+            "orphan_credits_injected": orphan_credits,
+            "orders_adjusted": adjusted, **stats}
 
 
 if __name__ == "__main__":
     import sys
 
-    # mode -> (seed, orphan scope, orphan payment rate)
-    MODES = {"default": (42, "any", 0.002),
-             "single": (11, "single", 0.005),
-             "split": (12, "split", 0.05)}
-    seed, scope, orphan_rate = MODES[sys.argv[1] if len(sys.argv) > 1 else "default"]
+    MODES = {
+        "default": dict(seed=42, orphan_scope="any", orphan_payment_rate=0.002),
+        "single": dict(seed=11, orphan_scope="single", orphan_payment_rate=0.005),
+        "split": dict(seed=12, orphan_scope="split", orphan_payment_rate=0.05),
+        "noisy": dict(seed=13, orphan_scope="any", orphan_payment_rate=0.05,
+                      order_noise_rate=0.5),
+    }
+    mode = sys.argv[1] if len(sys.argv) > 1 else "default"
     engine = create_engine(DATABASE_URL)
     with Session(engine) as s:
-        print(build_dataset(s, seed=seed, unsettled_rate=0.005, refund_rate=0.03,
-                            undeducted_rate=0.1, orphan_payment_rate=orphan_rate,
-                            orphan_credit_rate=0.02, orphan_scope=scope))
+        print(build_dataset(s, unsettled_rate=0.005, refund_rate=0.03,
+                            undeducted_rate=0.1, orphan_credit_rate=0.02,
+                            **MODES[mode]))
     engine.dispose()

@@ -84,5 +84,13 @@ def match_by_balance(orphan: Orphan, index: OrderIndex) -> int | None:
             if o.amount - o.linked == orphan.amount]
     return _nearest(hits, orphan.captured_at)
 
+TOLERANCE = 0.25
 
-MATCHERS = {"exact_amount": match_exact_amount, "balance": match_by_balance}
+
+def match_balance_tolerant(orphan: Orphan, index: OrderIndex) -> int | None:
+    """Like match_by_balance, but lets the order total be off by up to 25%."""
+    hits = [o for o in index.candidates(orphan.captured_at)
+            if abs(o.amount - o.linked - orphan.amount) <= TOLERANCE * o.amount]
+    return _nearest(hits, orphan.captured_at)
+MATCHERS = {"exact_amount": match_exact_amount, "balance": match_by_balance,
+            "balance_tolerant": match_balance_tolerant}
